@@ -229,7 +229,7 @@ export async function gatherPayrollRange(months: Month[], feePct: number): Promi
     }
   }
 
-  const [payableByMonth, cancelled] = await Promise.all([
+  const [payableByMonth, cancelled, movedIn] = await Promise.all([
     loadPayableByMonth(lessonToGroup, rangeStart, rangeEnd),
     // Отменённые занятия не входят в делитель — кроме сорванных по вине
     // преподавателя: такой день остаётся в делителе, и за него не платят.
@@ -242,6 +242,22 @@ export async function gatherPayrollRange(months: Month[], feePct: number): Promi
             date: { gte: rangeStart, lt: rangeEnd },
             // явный OR: у старых отмен cancelFault = NULL, и они должны попадать в выборку
             OR: [{ cancelFault: null }, { cancelFault: { not: "TEACHER" } }],
+            // разовое занятие после переноса не было в расписании — его отмена делитель не уменьшает
+            movedFrom: null,
+          },
+          select: { lessonId: true, date: true },
+        })
+      : Promise.resolve([]),
+    // Разовые занятия после переноса входят в делитель вместо перенесённых
+    // (исходная дата отменена с cancelFault = "MOVED" и из делителя вычтена).
+    // Сорванное по вине преподавателя разовое занятие остаётся в делителе, как и обычное.
+    lessonToGroup.size
+      ? prisma.lessonSession.findMany({
+          where: {
+            lessonId: { in: [...lessonToGroup.keys()] },
+            movedFrom: { not: null },
+            date: { gte: rangeStart, lt: rangeEnd },
+            OR: [{ cancelled: false }, { cancelFault: "TEACHER" }],
           },
           select: { lessonId: true, date: true },
         })
@@ -261,6 +277,16 @@ export async function gatherPayrollRange(months: Month[], feePct: number): Promi
     m.set(gid, (m.get(gid) ?? 0) + 1);
   }
 
+  const movedByMonth = new Map<string, Map<string, number>>();
+  for (const c of movedIn) {
+    const gid = lessonToGroup.get(c.lessonId);
+    if (!gid) continue;
+    const mk = utcKey(c.date);
+    let m = movedByMonth.get(mk);
+    if (!m) movedByMonth.set(mk, (m = new Map()));
+    m.set(gid, (m.get(gid) ?? 0) + 1);
+  }
+
   // Пакеты считаются по всем группам с предметом: посещения в группе без
   // преподавателя тоже списывают занятия из пакета ученика
   const packagedByMonth = months.some((m) => isPackagedMonth(m.year, m.month0))
@@ -272,6 +298,7 @@ export async function gatherPayrollRange(months: Month[], feePct: number): Promi
     const monthlyFee = feesFor(year, month0);
 
     const cancelledByGroup = cancelledByMonth.get(mk) ?? new Map<string, number>();
+    const movedByGroup = movedByMonth.get(mk) ?? new Map<string, number>();
     const teachers: PayrollTeacher[] = teachersDb.map((t) => ({
       id: t.id,
       groups: t.groups.map((g) => ({
@@ -280,7 +307,8 @@ export async function gatherPayrollRange(months: Month[], feePct: number): Promi
         scheduledLessons: Math.max(
           0,
           slotLessonsInMonth(year, month0, g.lessons, g.startDate) -
-            (cancelledByGroup.get(g.id) ?? 0)
+            (cancelledByGroup.get(g.id) ?? 0) +
+            (movedByGroup.get(g.id) ?? 0)
         ),
         studentIds: g.students.map((s) => s.id),
       })),

@@ -14,6 +14,7 @@ const TITLES: Record<string, string> = {
   "/groups": "Группы",
   "/schedule": "Расписание",
   "/journal": "Журнал посещаемости",
+  "/unfilled": "Незаполненные занятия",
   "/grades": "Успеваемость",
   "/tests": "Тесты и контрольные",
   "/homework": "Домашние задания",

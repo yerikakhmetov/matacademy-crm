@@ -14,6 +14,7 @@ import { TeacherDashboard } from "./TeacherDashboard";
 import { getSettings } from "@/lib/settings";
 import { cachedPackageAlerts } from "@/lib/reminders";
 import { schoolClock, schoolMonthStart } from "@/lib/school-time";
+import { loadUnfilled } from "@/lib/unfilled";
 
 export const dynamic = "force-dynamic";
 
@@ -58,6 +59,17 @@ export default async function DashboardPage() {
       }),
       prisma.student.findMany({ where: { status: "PAUSED" }, take: 3 }),
     ]);
+
+  // Кто из преподавателей не заполнил прошедшие занятия (отметки, перенос или отмена)
+  const unfilledAll = await loadUnfilled({});
+  const unfilledByTeacher = new Map<string, { id: string; name: string; count: number }>();
+  for (const o of unfilledAll) {
+    const k = o.teacherId ?? "none";
+    const cur = unfilledByTeacher.get(k) ?? { id: k, name: o.teacherName ?? "Без преподавателя", count: 0 };
+    cur.count++;
+    unfilledByTeacher.set(k, cur);
+  }
+  const unfilledTop = [...unfilledByTeacher.values()].sort((a, b) => b.count - a.count);
 
   const totalDebt = debtStudents.reduce((a, s) => a + s.balance, 0);
   const countByStage = (k: string) => stageCounts.find((s) => s.stage === k)?._count ?? 0;
@@ -106,6 +118,25 @@ export default async function DashboardPage() {
           </div>
         ))}
       </div>
+
+      {unfilledAll.length > 0 && (
+        <div className="card" style={{ marginTop: 16, borderColor: "var(--warn)" }}>
+          <div className="card-h">
+            <h3>Не заполнено преподавателями · {unfilledAll.length}</h3>
+            <Link className="link" href="/unfilled">
+              Подробнее →
+            </Link>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", padding: "4px 18px 16px" }}>
+            {unfilledTop.map((t) => (
+              <Link key={t.id} href={`/unfilled?teacher=${t.id}`} className="chip c-warn" style={{ textDecoration: "none" }}>
+                <span className="d" />
+                {t.name} · {t.count}
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="two-col" style={{ marginTop: 16 }}>
         <div className="card">

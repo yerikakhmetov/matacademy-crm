@@ -2,7 +2,8 @@
 
 import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
-import { saveAttendance, setLessonCancelled } from "@/app/actions/lessons";
+import Link from "next/link";
+import { moveLesson, saveAttendance, setLessonCancelled, undoLessonMove } from "@/app/actions/lessons";
 import { initials, avatarColor } from "@/lib/format";
 import { Icon } from "@/components/Icon";
 
@@ -16,6 +17,10 @@ const FAULTS: { key: Fault; label: string; hint: string }[] = [
   { key: "TEACHER", label: "По вине преподавателя", hint: "за это занятие преподавателю не платят" },
   { key: "OTHER", label: "Другая причина", hint: "день не входит в расчёт зарплаты" },
 ];
+const FIELD = { background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 9, padding: "8px 10px", fontSize: 14, color: "var(--ink)" } as const;
+const fmtDay = (iso: string) =>
+  new Date(iso + "T00:00:00.000Z").toLocaleDateString("ru-RU", { day: "numeric", month: "long", weekday: "short", timeZone: "UTC" });
+
 // state = null — по ученику ещё нет отметки: учитель выбирает сам, «Был» заранее не ставим
 type S = { id: string; name: string; grade: string | null; state: AttState | null };
 
@@ -37,6 +42,12 @@ export function AttendanceForm({
   cancelled,
   cancelReason,
   cancelFault,
+  slotTime,
+  movedTo,
+  movedToTime,
+  movedFrom,
+  movedReason,
+  movedTime,
 }: {
   lessonId: string;
   date: string;
@@ -51,6 +62,15 @@ export function AttendanceForm({
   cancelReason: string;
   /** "TEACHER" — сорвано по вине преподавателя, день остаётся в делителе зарплаты */
   cancelFault: string;
+  /** время занятия по расписанию — по умолчанию для переноса */
+  slotTime: string;
+  /** занятие этой даты перенесено на movedTo (iso) в movedToTime */
+  movedTo: string | null;
+  movedToTime: string | null;
+  /** эта дата — разовое занятие, перенесённое с movedFrom (iso) */
+  movedFrom: string | null;
+  movedReason: string;
+  movedTime: string | null;
 }) {
   const router = useRouter();
   const [pending, start] = useTransition();
@@ -80,6 +100,33 @@ export function AttendanceForm({
       await setLessonCancelled(lessonId, date, true, reason, fault);
       setCancelOpen(false);
       setReason("");
+      router.refresh();
+    });
+  }
+
+  // Перенос: новая дата, время и обязательная причина
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [moveError, setMoveError] = useState<string | null>(null);
+  function submitMove(formData: FormData) {
+    setMoveError(null);
+    start(async () => {
+      const res = await moveLesson(lessonId, date, formData);
+      if (res?.error) {
+        setMoveError(res.error);
+        return;
+      }
+      setMoveOpen(false);
+      router.refresh();
+    });
+  }
+  function undoMove() {
+    setMoveError(null);
+    start(async () => {
+      const res = await undoLessonMove(lessonId, date);
+      if (res?.error) {
+        setMoveError(res.error);
+        return;
+      }
       router.refresh();
     });
   }
@@ -118,7 +165,33 @@ export function AttendanceForm({
 
   return (
     <div className="two-col">
-      {cancelled ? (
+      {cancelled && movedTo ? (
+        <div className="card">
+          <div className="card-h">
+            <h3>Посещаемость</h3>
+            <span className="chip c-warn"><span className="d" />Перенесено</span>
+          </div>
+          <div style={{ padding: 24, textAlign: "center" }}>
+            <div aria-hidden="true" style={{ fontSize: 34, marginBottom: 8 }}>📅</div>
+            <div style={{ fontWeight: 700, marginBottom: 4 }}>
+              Занятие перенесено на {fmtDay(movedTo)}, {movedToTime ?? slotTime}
+            </div>
+            <p className="mut" style={{ fontSize: 13, margin: "0 0 16px" }}>Причина: {cancelReason || "не указана"}</p>
+            <div style={{ display: "flex", gap: 8, justifyContent: "center", flexWrap: "wrap" }}>
+              <Link className="btn" href={`/schedule/${lessonId}?date=${movedTo}`}>
+                <Icon name="check" size={15} />
+                Отметить учеников {fmtDay(movedTo)}
+              </Link>
+              {canCancel && (
+                <button className="btn ghost" type="button" onClick={undoMove} disabled={pending}>
+                  {pending ? "Отменяем…" : "Отменить перенос"}
+                </button>
+              )}
+            </div>
+            {moveError && <p role="alert" style={{ color: "var(--bad-ink)", fontWeight: 600, fontSize: 13, marginTop: 10 }}>{moveError}</p>}
+          </div>
+        </div>
+      ) : cancelled ? (
         <div className="card">
           <div className="card-h">
             <h3>Посещаемость</h3>
@@ -159,20 +232,77 @@ export function AttendanceForm({
             </span>
           </div>
 
-          {/* Занятие состоялось или нет — это решает зарплату, поэтому вынесено наверх */}
+          {movedFrom && (
+            <div style={{ padding: "10px 18px", borderBottom: "1px solid var(--line-2)", background: "var(--accent-soft)", fontSize: 13 }}>
+              <b>Разовое занятие{movedTime ? ` в ${movedTime}` : ""}</b> — перенесено с{" "}
+              <Link className="link" href={`/schedule/${lessonId}?date=${movedFrom}`}>{fmtDay(movedFrom)}</Link>
+              {movedReason ? `. Причина: ${movedReason}` : ""}
+            </div>
+          )}
+
+          {/* Занятие состоялось, перенесено или нет — это решает зарплату, поэтому вынесено наверх */}
           {canCancel && (
             <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 18px", borderBottom: "1px solid var(--line-2)", flexWrap: "wrap" }}>
               <span className="mut" style={{ fontSize: 12.5 }}>Занятие:</span>
-              <span className="chip c-ok"><span className="d" />Состоялось</span>
+              <span className="chip c-ok"><span className="d" />Провёл</span>
+              {!movedFrom && (
+                <button
+                  className="btn ghost"
+                  type="button"
+                  onClick={() => {
+                    setMoveOpen((v) => !v);
+                    setCancelOpen(false);
+                  }}
+                  disabled={pending}
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                >
+                  Перенёс
+                </button>
+              )}
               <button
                 className="btn ghost"
                 type="button"
-                onClick={() => setCancelOpen((v) => !v)}
+                onClick={() => {
+                  setCancelOpen((v) => !v);
+                  setMoveOpen(false);
+                }}
                 disabled={pending}
                 style={{ padding: "4px 10px", fontSize: 12, color: "var(--bad)" }}
               >
                 Не состоялось
               </button>
+            </div>
+          )}
+
+          {canCancel && moveOpen && (
+            // отдельная форма внутри формы недопустима — поля читаем через form атрибут
+            <div style={{ padding: "14px 18px", borderBottom: "1px solid var(--line-2)", background: "var(--surface-2)" }}>
+              <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: ".06em", color: "var(--ink-3)", fontWeight: 700, marginBottom: 8 }}>
+                Перенос занятия {fmtDay(date)}
+              </div>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                <label style={{ fontSize: 12.5 }}>
+                  <span className="mut" style={{ display: "block", marginBottom: 4 }}>Новая дата</span>
+                  <input form="move-form" type="date" name="toDate" required style={FIELD} />
+                </label>
+                <label style={{ fontSize: 12.5 }}>
+                  <span className="mut" style={{ display: "block", marginBottom: 4 }}>Время</span>
+                  <input form="move-form" type="time" name="toTime" defaultValue={slotTime} style={FIELD} />
+                </label>
+              </div>
+              <input form="move-form" name="reason" required placeholder="Причина переноса — обязательно" style={{ ...FIELD, width: "100%" }} autoComplete="off" />
+              <p className="mut" style={{ fontSize: 11.5, margin: "6px 0 0" }}>
+                В этот день занятие не войдёт в расчёт, а на новой дате появится разовое занятие — там отметите учеников. Родителям уйдёт уведомление, если оно включено в настройках.
+              </p>
+              {moveError && <p role="alert" style={{ color: "var(--bad-ink)", fontWeight: 600, fontSize: 13, margin: "8px 0 0" }}>{moveError}</p>}
+              <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                <button className="btn" type="submit" form="move-form" disabled={pending}>
+                  {pending ? "Переносим…" : "Перенести"}
+                </button>
+                <button className="btn ghost" type="button" onClick={() => setMoveOpen(false)} disabled={pending}>
+                  Назад
+                </button>
+              </div>
             </div>
           )}
 
@@ -297,6 +427,16 @@ export function AttendanceForm({
           )}
         </form>
       )}
+      {/* форма переноса: поля выше привязаны к ней атрибутом form */}
+      {/* onSubmit, а не action: action после отправки сбрасывает поля, и при ошибке пропали бы дата и причина */}
+      <form
+        id="move-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submitMove(new FormData(e.currentTarget));
+        }}
+        hidden
+      />
 
       <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
         <div className="card" style={{ padding: 18 }}>

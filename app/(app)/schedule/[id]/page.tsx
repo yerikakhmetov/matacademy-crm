@@ -68,6 +68,13 @@ export default async function LessonPage({
       },
     }),
   ]);
+  // Разовое занятие после переноса: откуда перенесли и почему (причина хранится на исходной дате)
+  const movedSource = session2?.movedFrom
+    ? await prisma.lessonSession.findUnique({
+        where: { lessonId_date: { lessonId: id, date: session2.movedFrom } },
+        select: { cancelReason: true },
+      })
+    : null;
   const recMap = new Map(records.map((r) => [r.studentId, r]));
   const students = lesson.group.students.map((s) => {
     const r = recMap.get(s.id);
@@ -95,7 +102,10 @@ export default async function LessonPage({
           <div>
             <h1 style={{ fontSize: 22 }}>{lesson.group.name}</h1>
             <p>
-              {DAYS[lesson.dayOfWeek]} · {lesson.startTime} · {lesson.room} · {lesson.group.teacher?.name ?? "—"}
+              {session2?.movedFrom
+                ? `Разовое занятие · ${session2.movedTime || lesson.startTime}`
+                : `${DAYS[lesson.dayOfWeek]} · ${lesson.startTime}`}{" "}
+              · {lesson.room} · {lesson.group.teacher?.name ?? "—"}
             </p>
           </div>
         </div>
@@ -125,6 +135,21 @@ export default async function LessonPage({
         cancelled={!!session2?.cancelled}
         cancelReason={session2?.cancelReason ?? ""}
         cancelFault={session2?.cancelFault ?? ""}
+        slotTime={lesson.startTime}
+        movedTo={session2?.movedTo ? session2.movedTo.toISOString().slice(0, 10) : null}
+        movedToTime={
+          session2?.movedTo
+            ? ((
+                await prisma.lessonSession.findUnique({
+                  where: { lessonId_date: { lessonId: id, date: session2.movedTo } },
+                  select: { movedTime: true },
+                })
+              )?.movedTime ?? lesson.startTime)
+            : null
+        }
+        movedFrom={session2?.movedFrom ? session2.movedFrom.toISOString().slice(0, 10) : null}
+        movedReason={movedSource?.cancelReason ?? ""}
+        movedTime={session2?.movedTime ?? null}
       />
 
       <div style={{ marginTop: 16 }}>

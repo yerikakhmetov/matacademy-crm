@@ -415,12 +415,19 @@ model LessonSession {
   topic     String   @default("") // тема урока («что проходили»)
   cancelled Boolean  @default(false) // занятие не состоялось (праздник, болезнь преподавателя)
   cancelReason String? // почему отменено
-  cancelFault String? // TEACHER — по вине преподавателя (день остаётся в делителе зарплаты); SCHOOL/OTHER — нет
+  cancelFault String? // TEACHER — по вине преподавателя (день остаётся в делителе зарплаты); SCHOOL/OTHER/MOVED — нет
+  // Перенос. На исходной дате: cancelled = true, cancelFault = "MOVED", movedTo — новая дата.
+  // На новой дате создаётся своя запись с movedFrom: это разовое занятие, на нём отмечают учеников,
+  // и оно входит в делитель зарплаты вместо перенесённого.
+  movedTo   DateTime?
+  movedFrom DateTime?
+  movedTime String? // время разового занятия «HH:MM»; пусто — как у слота
   materials Material[] // материалы, разобранные на этом занятии
   createdAt DateTime @default(now())
 
   @@unique([lessonId, date])
   @@index([lessonId])
+  @@index([date])
 }
 
 // Посещаемость — отметка ученика на конкретную дату занятия

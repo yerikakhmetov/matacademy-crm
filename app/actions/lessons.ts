@@ -11,6 +11,7 @@ import { recalcAttendance } from "@/lib/attendance";
 import { isCuratorOfGroup } from "@/lib/curator";
 import { UserError, asResult, assertEditor, assertStudentInGroup, int, parseDate, str } from "./_shared";
 import { invalidatePackageAlerts } from "@/lib/reminders";
+import { moveTargetProblem } from "@/lib/lesson-occurrences";
 
 // ---------- Расписание ----------
 export async function createLesson(formData: FormData) {
@@ -161,7 +162,10 @@ export async function setLessonCancelled(lessonId: string, dateStr: string, canc
       update: { cancelled: true, cancelReason: str(reason) || null, cancelFault: faultValue },
     });
   } else {
-    await prisma.lessonSession.updateMany({ where: { lessonId, date }, data: { cancelled: false, cancelReason: null, cancelFault: null } });
+    // «Занятие состоялось» на перенесённой дате — это отмена переноса
+    const cur = await prisma.lessonSession.findUnique({ where: { lessonId_date: { lessonId, date } }, select: { movedTo: true } });
+    if (cur?.movedTo) await dropMovedOccurrence(lessonId, cur.movedTo);
+    await prisma.lessonSession.updateMany({ where: { lessonId, date }, data: { cancelled: false, cancelReason: null, cancelFault: null, movedTo: null } });
   }
 
   await logAudit("UPDATE", "Занятие", `${lesson.group.name} · ${dateStr} · ${cancelled ? (faultValue === "TEACHER" ? "отменено по вине преподавателя" : "отменено") : "восстановлено"}`);
@@ -242,10 +246,11 @@ async function doSaveAttendance(lessonId: string, dateStr: string, formData: For
     // к ней могут быть привязаны материалы, а отмена занятия хранится тут же.
     const existing = await prisma.lessonSession.findUnique({
       where: { lessonId_date: { lessonId, date } },
-      select: { id: true, cancelled: true, _count: { select: { materials: true } } },
+      select: { id: true, cancelled: true, movedFrom: true, _count: { select: { materials: true } } },
     });
     if (existing) {
-      if (existing.cancelled || existing._count.materials > 0) {
+      // запись разового занятия (после переноса) удалять нельзя: без неё пропадёт само занятие
+      if (existing.cancelled || existing.movedFrom || existing._count.materials > 0) {
         await prisma.lessonSession.update({ where: { id: existing.id }, data: { topic: "" } });
       } else {
         await prisma.lessonSession.delete({ where: { id: existing.id } });
@@ -259,4 +264,108 @@ async function doSaveAttendance(lessonId: string, dateStr: string, formData: For
   revalidatePath(`/schedule/${lessonId}`);
   revalidatePath("/schedule");
   revalidatePath("/students");
+}
+
+// ---------- Перенос занятия ----------
+// Урок не прошёл в свой день, а прошёл (или пройдёт) в другой. Исходная дата закрывается
+// как отменённая с cancelFault = "MOVED" (в делитель зарплаты не входит), а на новой дате
+// появляется разовое занятие (LessonSession.movedFrom): на нём отмечают учеников, его
+// посещения оплачиваются и списываются из пакета, и оно входит в делитель вместо исходного.
+export async function moveLesson(lessonId: string, fromIso: string, formData: FormData) {
+  return asResult(() => doMoveLesson(lessonId, fromIso, formData));
+}
+
+async function lessonForMark(lessonId: string) {
+  const session = await auth();
+  if (!session?.user) throw new UserError("Требуется вход");
+  const lesson = await prisma.lesson.findUnique({
+    where: { id: lessonId },
+    include: { group: { include: { teacher: true, students: { select: { id: true } } } } },
+  });
+  if (!lesson) throw new UserError("Занятие не найдено");
+  const ownsLesson = lesson.group.teacher?.userId === session.user.id;
+  const curates = await isCuratorOfGroup(session.user.id, lesson.groupId);
+  if (!(await canEditData(session.user.role)) && !ownsLesson && !curates) throw new UserError("Недостаточно прав");
+  return lesson;
+}
+
+const dayOf = (iso: string) => new Date(iso + "T00:00:00.000Z");
+const ruDate = (iso: string) => dayOf(iso).toLocaleDateString("ru-RU", { day: "numeric", month: "long", timeZone: "UTC" });
+
+async function doMoveLesson(lessonId: string, fromIso: string, formData: FormData) {
+  const lesson = await lessonForMark(lessonId);
+  const toIso = str(formData.get("toDate"));
+  const time = str(formData.get("toTime"));
+  const reason = str(formData.get("reason"));
+  if (!reason) throw new UserError("Укажите причину переноса");
+  if (time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new UserError("Время в формате ЧЧ:ММ");
+  const problem = moveTargetProblem({ ...lesson, groupId: lesson.groupId }, { id: lesson.groupId, startDate: lesson.group.startDate }, fromIso, toIso);
+  if (problem) throw new UserError(problem);
+
+  const from = dayOf(fromIso);
+  const to = dayOf(toIso);
+  const [src, dst, dstMarks] = await Promise.all([
+    prisma.lessonSession.findUnique({ where: { lessonId_date: { lessonId, date: from } } }),
+    prisma.lessonSession.findUnique({ where: { lessonId_date: { lessonId, date: to } } }),
+    prisma.attendance.count({ where: { lessonId, date: to } }),
+  ]);
+  if (src?.movedFrom) throw new UserError("Это уже перенесённое занятие. Чтобы перенести его снова, отмените перенос на исходной дате");
+  if (src?.movedTo) throw new UserError("Занятие уже перенесено — сначала отмените прежний перенос");
+  if (dst || dstMarks > 0) throw new UserError("На эту дату у занятия уже есть запись — выберите другой день");
+
+  await prisma.$transaction([
+    prisma.attendance.deleteMany({ where: { lessonId, date: from } }),
+    prisma.lessonSession.upsert({
+      where: { lessonId_date: { lessonId, date: from } },
+      create: { lessonId, date: from, cancelled: true, cancelReason: reason, cancelFault: "MOVED", movedTo: to },
+      update: { cancelled: true, cancelReason: reason, cancelFault: "MOVED", movedTo: to },
+    }),
+    prisma.lessonSession.create({ data: { lessonId, date: to, movedFrom: from, movedTime: time || null } }),
+  ]);
+  await recalcAttendance(lesson.group.students.map((s) => s.id));
+  invalidatePackageAlerts();
+
+  await logAudit("UPDATE", "Занятие", `${lesson.group.name} · ${fromIso} → ${toIso}${time ? " " + time : ""} · перенос: ${reason}`);
+
+  const st = await getSettings();
+  if (st.notifyCancel) {
+    const text = `${st.schoolName}: занятие группы «${lesson.group.name}» ${ruDate(fromIso)} перенесено на ${ruDate(toIso)}, ${time || lesson.startTime}.${reason ? " Причина: " + reason : ""}`;
+    const ids = lesson.group.students.map((s) => s.id);
+    await notifyParents(ids, text);
+    if (st.notifyStudent) await notifyStudentsDirect(ids, text);
+  }
+  revalidateLessonViews(lessonId);
+}
+
+// Убрать разовое занятие переноса. Если на нём уже отмечали учеников — не трогаем:
+// отметки ушли бы в зарплату и пакеты, пусть их сначала уберут осознанно.
+async function dropMovedOccurrence(lessonId: string, to: Date) {
+  const marks = await prisma.attendance.count({ where: { lessonId, date: to } });
+  if (marks > 0) throw new UserError("На новой дате уже отмечены ученики — перенос не отменить");
+  await prisma.lessonSession.deleteMany({ where: { lessonId, date: to, movedFrom: { not: null } } });
+}
+
+export async function undoLessonMove(lessonId: string, fromIso: string) {
+  return asResult(async () => {
+    const lesson = await lessonForMark(lessonId);
+    const from = dayOf(fromIso);
+    const src = await prisma.lessonSession.findUnique({ where: { lessonId_date: { lessonId, date: from } } });
+    if (!src?.movedTo) throw new UserError("Это занятие не переносили");
+    await dropMovedOccurrence(lessonId, src.movedTo);
+    await prisma.lessonSession.update({
+      where: { id: src.id },
+      data: { cancelled: false, cancelReason: null, cancelFault: null, movedTo: null },
+    });
+    await logAudit("UPDATE", "Занятие", `${lesson.group.name} · ${fromIso} · перенос отменён`);
+    revalidateLessonViews(lessonId);
+  });
+}
+
+function revalidateLessonViews(lessonId: string) {
+  revalidatePath(`/schedule/${lessonId}`);
+  revalidatePath("/schedule");
+  revalidatePath("/journal");
+  revalidatePath("/payroll");
+  revalidatePath("/dashboard");
+  revalidatePath("/unfilled");
 }

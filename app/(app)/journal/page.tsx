@@ -5,24 +5,13 @@ import { getTeacherIdForUser, isTeacher } from "@/lib/teacher";
 import { curatorGroupIds, groupWhereFor, isCurator } from "@/lib/curator";
 import { initials, avatarColor } from "@/lib/format";
 import { getSettings } from "@/lib/settings";
-import { slotRunsOn } from "@/lib/payroll-calc";
+import { occurrencesBetween } from "@/lib/lesson-occurrences";
+import { loadMovedIn } from "@/lib/unfilled";
 import { JournalFilters } from "./JournalFilters";
 
 export const dynamic = "force-dynamic";
 
 const MONTH_NAMES = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
-
-// Даты в месяце, совпадающие с днём недели (1..6, Пн..Сб). Всё в UTC — как хранятся отметки.
-function datesInMonth(year: number, month0: number, dayOfWeek: number): Date[] {
-  const res: Date[] = [];
-  const d = new Date(Date.UTC(year, month0, 1));
-  while (d.getUTCMonth() === month0) {
-    const js = d.getUTCDay() === 0 ? 7 : d.getUTCDay();
-    if (js === dayOfWeek) res.push(new Date(d));
-    d.setUTCDate(d.getUTCDate() + 1);
-  }
-  return res;
-}
 
 export default async function JournalPage({ searchParams }: { searchParams: Promise<{ group?: string; month?: string }> }) {
   const sp = await searchParams;
@@ -77,23 +66,20 @@ export default async function JournalPage({ searchParams }: { searchParams: Prom
   });
   if (!group) return null;
 
-  // Все занятия-даты группы в этом месяце
-  type Occ = { lessonId: string; date: Date; iso: string; day: number; time: string };
-  const occurrences: Occ[] = [];
-  for (const l of group.lessons) {
-    // до начала группы и до появления слота занятий не было; убранный слот — прошлые даты остаются, новых нет.
-    // Та же функция считает делитель зарплаты, поэтому столбцы журнала и зарплата совпадают.
-    for (const d of datesInMonth(year, month0, l.dayOfWeek)) {
-      if (!slotRunsOn(d, l, group.startDate)) continue;
-      occurrences.push({ lessonId: l.id, date: d, iso: d.toISOString().slice(0, 10), day: d.getUTCDate(), time: l.startTime });
-    }
-  }
-  occurrences.sort((a, b) => a.date.getTime() - b.date.getTime() || a.time.localeCompare(b.time));
+  // Все занятия-даты группы в этом месяце: слоты расписания и разовые занятия после переноса.
+  // До начала группы и до появления слота занятий не было; убранный слот — прошлые даты остаются, новых нет.
+  // Та же логика (slotRunsOn) считает делитель зарплаты, поэтому столбцы журнала и зарплата совпадают.
+  const monthStart = new Date(Date.UTC(year, month0, 1));
+  const monthEnd = new Date(Date.UTC(year, month0 + 1, 1));
+  const slots = group.lessons.map((l) => ({ ...l, groupId: group.id }));
+  const movedIn = await loadMovedIn(slots.map((l) => l.id), monthStart, monthEnd);
+  const occurrences = occurrencesBetween(slots, [group], movedIn, monthStart, monthEnd).map((o) => ({
+    ...o,
+    day: o.date.getUTCDate(),
+  }));
 
   // Отметки по всем занятиям группы за месяц
   const lessonIds = group.lessons.map((l) => l.id);
-  const monthStart = new Date(Date.UTC(year, month0, 1));
-  const monthEnd = new Date(Date.UTC(year, month0 + 1, 1));
   const records = lessonIds.length
     ? await prisma.attendance.findMany({ where: { lessonId: { in: lessonIds }, date: { gte: monthStart, lt: monthEnd } } })
     : [];
@@ -101,9 +87,13 @@ export default async function JournalPage({ searchParams }: { searchParams: Prom
   const cancelledRows = lessonIds.length
     ? await prisma.lessonSession.findMany({
         where: { lessonId: { in: lessonIds }, cancelled: true, date: { gte: monthStart, lt: monthEnd } },
-        select: { lessonId: true, date: true },
+        select: { lessonId: true, date: true, movedTo: true },
       })
     : [];
+  // перенесённые: в столбце исходной даты стрелка, а не крестик
+  const movedOut = new Map(
+    cancelledRows.filter((c) => c.movedTo).map((c) => [`${c.lessonId}|${c.date.toISOString().slice(0, 10)}`, c.movedTo!.toISOString().slice(0, 10)])
+  );
   const cancelledOcc = new Set(cancelledRows.map((c) => `${c.lessonId}|${c.date.toISOString().slice(0, 10)}`));
 
   // ключ: lessonId|iso|studentId -> состояние отметки
@@ -195,6 +185,8 @@ export default async function JournalPage({ searchParams }: { searchParams: Prom
                   <th className="jsticky">Ученик</th>
                   {occurrences.map((o, i) => {
                     const off = cancelledOcc.has(`${o.lessonId}|${o.iso}`);
+                    const movedTo = movedOut.get(`${o.lessonId}|${o.iso}`);
+                    const fmt = (iso: string) => `${Number(iso.slice(8, 10))} ${MONTH_NAMES[Number(iso.slice(5, 7)) - 1]}`;
                     const done = markedOcc.has(`${o.lessonId}|${o.iso}`) || off;
                     const ahead = isFuture(o) && !done;
                     return (
@@ -202,7 +194,11 @@ export default async function JournalPage({ searchParams }: { searchParams: Prom
                         <Link
                           href={`/schedule/${o.lessonId}?date=${o.iso}`}
                           title={
-                            off
+                            movedTo
+                              ? `Занятие ${o.day} перенесено на ${fmt(movedTo)}`
+                              : o.movedFrom
+                              ? `Перенесённое занятие (было ${fmt(o.movedFrom)}) · ${o.time}`
+                              : off
                               ? `Занятие ${o.day} · ${o.time} не состоялось`
                               : ahead
                                 ? `Занятие ${o.day} · ${o.time} ещё впереди`
@@ -218,7 +214,8 @@ export default async function JournalPage({ searchParams }: { searchParams: Prom
                           }}
                         >
                           {o.day}
-                          {off && <span style={{ display: "block", fontSize: 9, lineHeight: 1 }}>×</span>}
+                          {off && <span style={{ display: "block", fontSize: 9, lineHeight: 1 }}>{movedTo ? "→" : "×"}</span>}
+                          {o.movedFrom && !off && <span style={{ display: "block", fontSize: 9, lineHeight: 1, color: "var(--accent)" }}>↪</span>}
                           {!done && !ahead && <span style={{ display: "block", fontSize: 9, lineHeight: 1 }}>•</span>}
                         </Link>
                       </th>
@@ -253,7 +250,9 @@ export default async function JournalPage({ searchParams }: { searchParams: Prom
                               style={{ textDecoration: "none", color: "inherit", display: "block" }}
                             >
                               {cancelledOcc.has(`${o.lessonId}|${o.iso}`) ? (
-                                <span className="jcell jnone" title="занятие не состоялось">—</span>
+                                <span className="jcell jnone" title={movedOut.has(`${o.lessonId}|${o.iso}`) ? "занятие перенесено" : "занятие не состоялось"}>
+                                  {movedOut.has(`${o.lessonId}|${o.iso}`) ? "→" : "—"}
+                                </span>
                               ) : v === undefined ? (
                                 <span className="jcell jnone">·</span>
                               ) : v === "present" ? (
@@ -295,6 +294,9 @@ export default async function JournalPage({ searchParams }: { searchParams: Prom
         </span>
         <span>
           <span className="jcell jnone">·</span> не отмечено
+        </span>
+        <span>
+          <span className="jcell jnone">→</span> перенесено · ↪ разовое занятие после переноса
         </span>
       </div>
     </>

@@ -4,6 +4,8 @@ import { Icon } from "@/components/Icon";
 import { DAYS } from "@/lib/format";
 import { getSettings } from "@/lib/settings";
 import { lessonStatus, minutesUntil, nextLessonAfterToday, pickFocus, type LessonStatus } from "@/lib/teacher-today";
+import { loadMovedIn, loadUnfilled } from "@/lib/unfilled";
+import { UnfilledList } from "@/components/UnfilledList";
 
 const STATUS_CHIP: Record<LessonStatus, { cls: string; label: string }> = {
   marked: { cls: "c-ok", label: "Отмечено" },
@@ -40,8 +42,23 @@ export async function TeacherDashboard({ userId, name }: { userId: string; name?
   ]);
 
   const allLessons = groups.flatMap((g) => g.lessons.map((l) => ({ ...l, group: g })));
-  const todayRaw = allLessons.filter((l) => l.dayOfWeek === todayDow);
+  const todayIso = todayDate.toISOString().slice(0, 10);
+  // Сегодня: слоты по расписанию плюс разовые занятия, перенесённые на сегодня
+  const [movedToday, pendingAll] = await Promise.all([
+    loadMovedIn(allLessons.map((l) => l.id), todayDate, new Date(todayDate.getTime() + 86_400_000)),
+    loadUnfilled({ teacherId }),
+  ]);
+  const byId = new Map(allLessons.map((l) => [l.id, l]));
+  const todayRaw = [
+    ...allLessons.filter((l) => l.dayOfWeek === todayDow).map((l) => ({ ...l, moved: false })),
+    ...movedToday.flatMap((m) => {
+      const l = byId.get(m.lessonId);
+      return l ? [{ ...l, startTime: m.movedTime || l.startTime, moved: true }] : [];
+    }),
+  ];
   const todayIds = todayRaw.map((l) => l.id);
+  // прошлые дни — сегодняшние и так в блоке «Сегодня»
+  const pending = pendingAll.filter((o) => o.iso < todayIso).reverse();
 
   const [markedRows, cancelledRows] = todayIds.length
     ? await Promise.all([
@@ -84,6 +101,7 @@ export async function TeacherDashboard({ userId, name }: { userId: string; name?
           <p>
             {dateStr}
             {leftToMark > 0 ? ` · не отмечено занятий: ${leftToMark}` : ""}
+            {pending.length > 0 ? ` · не заполнено за прошлые дни: ${pending.length}` : ""}
           </p>
         </div>
       </div>
@@ -103,7 +121,7 @@ export async function TeacherDashboard({ userId, name }: { userId: string; name?
           <div className="mut" style={{ fontSize: 13 }}>
             {focus.lesson.room} · {focus.lesson.group._count.students} уч.
           </div>
-          <Link className="btn focus-btn" href={`/schedule/${focus.lesson.id}`}>
+          <Link className="btn focus-btn" href={`/schedule/${focus.lesson.id}?date=${todayIso}`}>
             <Icon name="check" size={16} />
             Отметить посещаемость
           </Link>
@@ -124,6 +142,21 @@ export async function TeacherDashboard({ userId, name }: { userId: string; name?
         </div>
       )}
 
+      {pending.length > 0 && (
+        <div className="card" style={{ marginTop: 16, borderColor: "var(--warn)" }}>
+          <div className="card-h">
+            <h3>Не заполнено за прошлые дни · {pending.length}</h3>
+            <Link className="link" href="/unfilled">
+              Все →
+            </Link>
+          </div>
+          <p className="mut" style={{ fontSize: 12.5, margin: "0 18px 4px" }}>
+            Откройте занятие и отметьте учеников. Если урок не проводили — нажмите «Перенёс» или «Не состоялось» и укажите причину.
+          </p>
+          <UnfilledList items={pending.slice(0, 8)} showTeacher={false} />
+        </div>
+      )}
+
       <div className="two-col" style={{ marginTop: 16 }}>
         <div className="card">
           <div className="card-h">
@@ -137,7 +170,7 @@ export async function TeacherDashboard({ userId, name }: { userId: string; name?
             {today.map((l) => {
               const st = STATUS_CHIP[lessonStatus(l, nowHHMM)];
               return (
-                <Link href={`/schedule/${l.id}`} className="list-row" key={l.id} style={{ textDecoration: "none" }}>
+                <Link href={`/schedule/${l.id}?date=${todayIso}`} className="list-row" key={l.id + (l.moved ? "m" : "")} style={{ textDecoration: "none" }}>
                   <div style={{ width: 46, fontWeight: 700, fontSize: 13 }} className="num">
                     {l.startTime}
                   </div>
@@ -147,6 +180,7 @@ export async function TeacherDashboard({ userId, name }: { userId: string; name?
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontWeight: 600 }}>{l.group.name}</div>
                     <div className="mut" style={{ fontSize: 12 }}>
+                      {l.moved ? "перенесённое занятие · " : ""}
                       {l.room} · {l.group._count.students} уч.
                     </div>
                   </div>
