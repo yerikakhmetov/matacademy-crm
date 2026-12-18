@@ -1,12 +1,11 @@
 import { prisma } from "./prisma";
+import { txSign } from "./revenue-sign.ts";
 
 // Доход считается по движениям денег (PaymentTx), а не по дате счёта:
 // частичная оплата попадает в тот месяц, когда её принесли, а возврат
 // уменьшает доход того месяца, когда деньги вернули.
 
-export function txSign(kind: string): 1 | -1 {
-  return kind === "REFUND" ? -1 : 1;
-}
+export { txSign };
 
 // Чистый доход за период (приходы минус возвраты).
 export async function netRevenue(from: Date, to?: Date): Promise<number> {
