@@ -577,6 +577,8 @@ model Payment {
   // пакет занятий (12 или 8 по предмету), а не календарный месяц. null — старый счёт
   // за календарный месяц (date). См. lib/packages.ts.
   studyMonth Int?
+  // Счёт выставлен из CRM продаж (sales.matacademy.kz): её ключ — повторный запрос не создаст второй счёт
+  salesRef   String?  @unique
   items     PaymentItem[]
   txs       PaymentTx[]
 
@@ -597,6 +599,8 @@ model PaymentTx {
   date      DateTime @default(now())
   note      String?
   createdBy String?
+  // Приход/возврат из CRM продаж (оплата Kaspi/Halyk через LMS): её ключ — второй раз не запишется
+  extRef    String?  @unique
   createdAt DateTime @default(now())
 
   @@index([paymentId])

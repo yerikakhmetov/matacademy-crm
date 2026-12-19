@@ -5,7 +5,8 @@ import { prisma } from "@/lib/prisma";
 import { auth } from "@/auth";
 import { logAudit } from "@/lib/audit";
 import { money } from "@/lib/format";
-import { getSettings, parseDiscounts, parseMultiTiers, multiTierFor, computePricing, splitAmount, isDiscountMode } from "@/lib/settings";
+import { splitAmount } from "@/lib/settings";
+import { priceInvoice, usePromoInTx, type InvoiceItem, type InvoicePrice } from "@/lib/invoice-pricing";
 import { recalc } from "@/lib/overdue";
 import { maxRefundable, outstanding, paymentStatus, planPaymentEdit, rescaleItems } from "@/lib/payments";
 import { UserError, asResult, assertEditor, int, parseDate, str, dateOrToday } from "./_shared";
@@ -46,69 +47,23 @@ async function createInvoiceImpl(studentId: string, formData: FormData) {
   let plan: string;
   let price: number;
   let basePrice = 0;
-  let discountPct = 0;
-  let promoApplyId: string | null = null;
-  let promoMaxUses = 0;
-  let items: { subjectId: string; subjectName: string; base: number; amount: number; lessonsPerMonth: number | null }[] = [];
+  let promo: InvoicePrice["promo"] = null;
+  let items: InvoiceItem[] = [];
 
   if (subjectIds.length > 0) {
-    // Новый режим: комбо-абонемент по предметам со скидками
-    const settings = await getSettings();
-    const subs = await prisma.subject.findMany({ where: { id: { in: subjectIds } } });
-    // сохранить порядок выбора
-    const chosen = subjectIds.map((id) => subs.find((s) => s.id === id)).filter(Boolean) as typeof subs;
-    if (chosen.length === 0) throw new UserError("Предметы не найдены");
-
-    const discName = str(formData.get("discount"));
-    const disc = parseDiscounts(settings.discounts).find((d) => d.name === discName);
-    discountPct = disc ? disc.percent : 0;
-    // Порог за количество предметов: либо процент, либо фиксированная цена пакета.
-    const tier = multiTierFor(chosen.length, parseMultiTiers(settings.multiDiscount));
-    const packagePrice = tier?.fixed ?? null;
-    // если пакет задан ценой, процентной мульти-скидки быть не должно — иначе двойной счёт
-    const multiTierPct = packagePrice != null ? 0 : (tier?.percent ?? 0);
-
-    // Персональная скидка ученика и авто-скидка «брат/сестра» (по телефону родителя)
-    const student = await prisma.student.findUnique({ where: { id: studentId }, select: { personalDiscount: true, parentPhone: true } });
-    const personalPct = Math.max(0, student?.personalDiscount ?? 0);
-    let siblingPct = 0;
-    if (settings.siblingDiscount > 0 && student?.parentPhone) {
-      const sib = await prisma.student.count({ where: { id: { not: studentId }, status: "ACTIVE", parentPhone: student.parentPhone } });
-      if (sib > 0) siblingPct = settings.siblingDiscount;
-    }
-
-    // Промокод (если введён и действителен)
-    let promoPct = 0;
-    const codeInput = str(formData.get("promo"));
-    if (codeInput) {
-      const code = codeInput.trim().toUpperCase().replace(/\s+/g, "");
-      const promo = await prisma.promoCode.findUnique({ where: { code } });
-      if (!promo || !promo.active) throw new UserError("Промокод не найден или отключён");
-      if (promo.maxUses > 0 && promo.usedCount >= promo.maxUses) throw new UserError("Промокод исчерпан");
-      if (promo.expiresAt && promo.expiresAt < new Date()) throw new UserError("Срок действия промокода истёк");
-      promoPct = promo.percent;
-      promoApplyId = promo.id;
-      promoMaxUses = promo.maxUses;
-    }
-
-    const mode = isDiscountMode(settings.discountMode) ? settings.discountMode : "add";
-    const pricing = computePricing({
-      subjects: chosen.map((s) => ({ id: s.id, name: s.name, price: s.price, lessonsPerMonth: s.lessonsPerMonth })),
+    // Комбо-абонемент по предметам со скидками — тот же расчёт, что у счетов из CRM продаж
+    const priced = await priceInvoice({
+      studentId,
+      subjectIds,
       months,
-      discountParts: [discountPct, multiTierPct, personalPct, siblingPct, promoPct],
-      mode,
-      packagePrice,
+      discountName: str(formData.get("discount")) || undefined,
+      promoCode: str(formData.get("promo")) || undefined,
     });
-    basePrice = pricing.base;
-    price = pricing.total;
-    plan = chosen.map((s) => s.name).join(" + ");
-    items = pricing.items.map((it) => ({
-      subjectId: it.id,
-      subjectName: it.name,
-      base: it.base,
-      amount: it.amount,
-      lessonsPerMonth: chosen.find((s) => s.id === it.id)?.lessonsPerMonth ?? null,
-    }));
+    plan = priced.plan;
+    price = priced.total;
+    basePrice = priced.base;
+    promo = priced.promo;
+    items = priced.items;
   } else {
     // Старый режим: ручная цена
     plan = str(formData.get("plan")) || "Обучение";
@@ -121,14 +76,7 @@ async function createInvoiceImpl(studentId: string, formData: FormData) {
   const purpose = `${plan} · ${studyMonthLabel(studyMonth, months)}`;
   const payItems = items.map((it) => ({ subjectId: it.subjectId, subjectName: it.subjectName, amount: it.amount, lessonsPerMonth: it.lessonsPerMonth }));
   await prisma.$transaction(async (tx) => {
-    if (promoApplyId) {
-      // Лимит проверяется в той же записи: два одновременных счёта не превысят maxUses
-      const used = await tx.promoCode.updateMany({
-        where: promoMaxUses > 0 ? { id: promoApplyId, usedCount: { lt: promoMaxUses } } : { id: promoApplyId },
-        data: { usedCount: { increment: 1 } },
-      });
-      if (used.count === 0) throw new UserError("Промокод исчерпан");
-    }
+    await usePromoInTx(tx, promo);
     // счёт хранит разбивку по предметам — по ней считаются доход по предметам и зарплата
     await tx.payment.create({
       data: {
