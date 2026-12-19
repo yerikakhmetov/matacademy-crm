@@ -15,7 +15,16 @@ import { nextStudyMonth, studyMonthLabel } from "./packages";
 import { maxRefundable, outstanding, paymentStatus } from "./payments";
 import { priceInvoice, usePromoInTx } from "./invoice-pricing";
 import { UserError } from "@/app/actions/_shared";
-import type { CreateInput, MoneyInput, NewStudent, QuoteInput } from "./sales-invoice-input";
+import { splitCustom, type CreateInput, type MoneyInput, type NewStudent, type QuoteInput } from "./sales-invoice-input";
+import type { InvoicePrice } from "./invoice-pricing";
+
+// Своя сумма менеджера заменяет расчёт по прайсу; доли предметов — в пропорции прайса (для зарплаты и занятий).
+function withCustomTotal(priced: InvoicePrice, amount?: number): InvoicePrice {
+  if (!amount) return priced;
+  const shares = splitCustom(priced.items.map((i) => ({ weight: i.base })), amount);
+  const items = priced.items.map((it, i) => ({ ...it, amount: shares[i].amount }));
+  return { ...priced, total: amount, items, promo: null };
+}
 
 // Ошибка с HTTP-кодом для API: 404 — нет счёта, 409 — конфликт (выбрать ученика, счёт уже изменился).
 export class SalesError extends Error {
@@ -41,7 +50,7 @@ async function nextMonthOf(studentId: string | null) {
 export async function salesQuote(q: QuoteInput, parentPhone?: string | null) {
   if (q.studentId && !(await prisma.student.findUnique({ where: { id: q.studentId }, select: { id: true } })))
     throw new SalesError("Ученик не найден в школе", 404);
-  const priced = await priceInvoice({ studentId: q.studentId, subjectIds: q.subjectIds, months: q.months, discountName: q.discount, promoCode: q.promo, siblingParentPhone: parentPhone });
+  const priced = withCustomTotal(await priceInvoice({ studentId: q.studentId, subjectIds: q.subjectIds, months: q.months, discountName: q.discount, promoCode: q.promo, siblingParentPhone: parentPhone }), q.amount);
   const studyMonth = await nextMonthOf(q.studentId);
   return {
     amount: priced.total,
@@ -91,9 +100,9 @@ export async function createSalesInvoice(input: CreateInput, newStudentConfirmed
   }
 
   const parentPhone = input.student ? normalizePhoneOrNull(input.student.parentPhone) : null;
-  const priced = await priceInvoice({
+  const priced = withCustomTotal(await priceInvoice({
     studentId, subjectIds: input.subjectIds, months: input.months, discountName: input.discount, promoCode: input.promo, siblingParentPhone: parentPhone,
-  });
+  }), input.amount);
   if (priced.total <= 0) throw new UserError("Сумма счёта должна быть больше нуля");
   const studyMonth = await nextMonthOf(studentId);
   const purpose = `${priced.plan} · ${studyMonthLabel(studyMonth, input.months)}`;
@@ -128,7 +137,7 @@ export async function createSalesInvoice(input: CreateInput, newStudentConfirmed
   await recalc(payment.studentId);
   invalidatePackageAlerts();
   const name = (await prisma.student.findUnique({ where: { id: payment.studentId }, select: { name: true } }))?.name ?? "";
-  await logAudit("CREATE", "Счёт", `${name} · ${purpose} · ${money(priced.total)} · CRM продаж (${input.by})${created ? " · новый ученик" : ""}`);
+  await logAudit("CREATE", "Счёт", `${name} · ${purpose} · ${money(priced.total)} · CRM продаж (${input.by})${input.amount ? " · своя сумма" : ""}${created ? " · новый ученик" : ""}`);
   return { paymentId: payment.id, studentId: payment.studentId, studentCreated: created, amount: priced.total, title: purpose };
 }
 

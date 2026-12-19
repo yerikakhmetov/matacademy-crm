@@ -4,7 +4,8 @@ import { MAX_PERIOD_MONTHS } from "./period.ts";
 
 export type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
 
-export type QuoteInput = { studentId: string | null; subjectIds: string[]; months: number; discount?: string; promo?: string };
+// amount — своя сумма счёта (ученик платит не по прайсу): скидки и промокод тогда не применяются.
+export type QuoteInput = { studentId: string | null; subjectIds: string[]; months: number; discount?: string; promo?: string; amount?: number };
 export type NewStudent = { name: string; phone: string | null; parentName: string | null; parentPhone: string | null };
 export type CreateInput = QuoteInput & { ref: string; student: NewStudent | null; by: string };
 export type MoneyInput = { ref: string; amount: number; date: Date; method: string | null; note: string | null };
@@ -23,14 +24,20 @@ export function parseQuote(body: unknown): Parsed<QuoteInput> {
   if (subjectIds.length === 0) return { ok: false, error: "Выберите хотя бы один предмет" };
   const months = typeof body.months === "number" && Number.isInteger(body.months) ? body.months : 1;
   if (months < 1 || months > MAX_PERIOD_MONTHS) return { ok: false, error: `Месяцев — от 1 до ${MAX_PERIOD_MONTHS}` };
+  const custom = body.amount;
+  if (custom !== undefined && custom !== null && (typeof custom !== "number" || !Number.isSafeInteger(custom) || custom <= 0 || custom > 50_000_000))
+    return { ok: false, error: "Некорректная сумма счёта" };
+  const amount = typeof custom === "number" ? custom : undefined;
   return {
     ok: true,
     value: {
       studentId: opt(body.studentId, 64),
       subjectIds,
       months,
-      discount: text(body.discount, 80) || undefined,
-      promo: text(body.promo, 40) || undefined,
+      // своя сумма окончательная: скидка и промокод не нужны и не списываются
+      discount: amount ? undefined : text(body.discount, 80) || undefined,
+      promo: amount ? undefined : text(body.promo, 40) || undefined,
+      ...(amount ? { amount } : {}),
     },
   };
 }
@@ -64,4 +71,17 @@ export function parseMoney(body: unknown): Parsed<MoneyInput> {
   if (Number.isNaN(date.getTime())) return { ok: false, error: "Некорректная дата" };
   const m = text(body.method, 40);
   return { ok: true, value: { ref, amount, date, method: METHODS.includes(m) ? m : null, note: opt(body.note, 300) } };
+}
+
+// Своя сумма счёта делится между предметами в той же пропорции, что и цена по прайсу (weight);
+// остаток от округления уходит последнему предмету — сумма долей всегда равна total.
+export function splitCustom<T extends { weight: number }>(items: T[], total: number): (T & { amount: number })[] {
+  const sum = items.reduce((a, i) => a + Math.max(0, i.weight), 0);
+  let left = total;
+  return items.map((it, i) => {
+    const last = i === items.length - 1;
+    const share = last ? left : Math.min(left, sum > 0 ? Math.floor((total * Math.max(0, it.weight)) / sum) : Math.floor(total / items.length));
+    left -= share;
+    return { ...it, amount: share };
+  });
 }
