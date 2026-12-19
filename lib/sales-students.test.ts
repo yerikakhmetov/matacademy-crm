@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { exportStudent, lessonsByStudent, type ExportStudentRow } from "./sales-students.ts";
+import { exportStudent, lessonsByStudent, salesSnapshot, type ExportStudentRow } from "./sales-students.ts";
 
 const d = (s: string) => new Date(s);
 const student = (over: Partial<ExportStudentRow> = {}): ExportStudentRow => ({
@@ -51,4 +51,19 @@ test("остатки занятий: по ученикам, с название�
   assert.equal(m.get("s2")?.length, 1);
   const s = exportStudent(student(), [...(m.get("s1") ?? [])].reverse());
   assert.deepEqual(s.lessons.map((l) => l.subject), ["Алгебра", "Геометрия"]);
+});
+
+test("снимок CRM подтверждает только полную выборку по независимым счётчикам", () => {
+  const list = [exportStudent(student(), [])];
+  const version = 1800000000000123;
+  const counts = { students: 1, invoices: 0, transactions: 0 };
+  const result = salesSnapshot(list, counts, version);
+  assert.equal(result?.complete, true);
+  assert.equal(result?.version, version);
+  assert.equal(result?.generatedAt, new Date(1800000000000).toISOString());
+  assert.deepEqual(result?.counts, counts);
+  for (const key of ["students", "invoices", "transactions"] as const) {
+    assert.equal(salesSnapshot(list, { ...counts, [key]: counts[key] + 1 }, version), null);
+  }
+  assert.equal(salesSnapshot(list, counts, NaN), null);
 });

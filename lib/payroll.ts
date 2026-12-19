@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { cache } from "react";
 import { prisma } from "./prisma";
 import { settledRatio } from "./payments.ts";
@@ -125,10 +126,10 @@ async function loadPackagedByMonth(
 // Оплаченные занятия учеников по всем их счетам с разбивкой по предметам.
 // Старые календарные счета дают занятия только за свои месяцы с начала пакетов:
 // более ранние месяцы уже оплачены по старым правилам.
-export async function loadCredits(studentIds: string[]): Promise<Credit[]> {
+export async function loadCredits(studentIds: string[], db: Prisma.TransactionClient = prisma): Promise<Credit[]> {
   if (studentIds.length === 0) return [];
   const startIdx = PACKAGE_BILLING_FROM.year * 12 + PACKAGE_BILLING_FROM.month0;
-  const items = await prisma.paymentItem.findMany({
+  const items = await db.paymentItem.findMany({
     where: { subjectId: { not: null }, payment: { paidAmount: { gt: 0 }, studentId: { in: studentIds } } },
     select: {
       subjectId: true,
@@ -454,15 +455,15 @@ export async function lessonsLeftBySubject(studentIds: string[], subjectId: stri
 
 // Остаток оплаченных занятий у всех (или указанных) учеников по всем предметам:
 // leftKey(studentId, subjectId) -> { left, total, unpaid }. Для напоминаний об оплате.
-export async function lessonsLeftAll(studentIds: string[]): Promise<Map<string, LessonsLeft>> {
+export async function lessonsLeftAll(studentIds: string[], db: Prisma.TransactionClient = prisma): Promise<Map<string, LessonsLeft>> {
   if (studentIds.length === 0) return new Map();
   const [credits, att, groups] = await Promise.all([
-    loadCredits(studentIds),
-    prisma.attendance.findMany({
+    loadCredits(studentIds, db),
+    db.attendance.findMany({
       where: { studentId: { in: studentIds }, date: { gte: packageBillingStart() }, lesson: { group: { subjectId: { not: null } } } },
       select: { studentId: true, present: true, excused: true, date: true, lesson: { select: { groupId: true } } },
     }),
-    prisma.group.findMany({ where: { subjectId: { not: null } }, select: { id: true, subjectId: true } }),
+    db.group.findMany({ where: { subjectId: { not: null } }, select: { id: true, subjectId: true } }),
   ]);
   const subjectOf = new Map(groups.map((g) => [g.id, g.subjectId!]));
   const visits: Visit[] = [];

@@ -61,3 +61,16 @@ export function lessonsByStudent(left: Map<string, { left: number; total: number
   }
   return out;
 }
+
+/** Версия — микросекунды по часам PostgreSQL в начале чтения снимка. */
+export function salesSnapshot(
+  students: ExportStudent[],
+  counts: { students: number; invoices: number; transactions: number },
+  version: number,
+) {
+  const invoices = students.flatMap(s => s.payments);
+  const transactions = invoices.reduce((sum, p) => sum + p.txs.length, 0);
+  if (!Number.isSafeInteger(version) || version <= 0 || counts.students !== students.length ||
+      counts.invoices !== invoices.length || counts.transactions !== transactions) return null;
+  return { students, generatedAt: new Date(Math.floor(version / 1000)).toISOString(), complete: true, version, counts };
+}
