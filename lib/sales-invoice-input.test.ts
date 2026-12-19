@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseCreate, parseMoney, parseQuote } from "./sales-invoice-input.ts";
+import { parseCreate, parseMoney, parseQuote, splitCustom } from "./sales-invoice-input.ts";
 
 test("расчёт: предметы без повторов, месяцы в пределах", () => {
   const r = parseQuote({ subjectIds: ["a", "b", "a", 5, ""], months: 3, discount: " Отличник ", promo: "" });
@@ -38,4 +38,20 @@ test("приход/возврат: целая положительная сум�
   for (const amount of [0, -5, 10.5, "100", 60_000_000]) assert.equal(parseMoney({ ref: "offline:123e4567", amount }).ok, false);
   assert.equal(parseMoney({ ref: "offline:123e4567", amount: 1, paidAt: "вчера" }).ok, false);
   assert.equal(parseMoney({ amount: 1 }).ok, false);
+});
+
+test("своя сумма: целая положительная, скидка и промокод при ней не действуют", () => {
+  const r = parseQuote({ subjectIds: ["a"], months: 1, amount: 42500, discount: "Отличник", promo: "NEW" });
+  assert.deepEqual(r, { ok: true, value: { studentId: null, subjectIds: ["a"], months: 1, discount: undefined, promo: undefined, amount: 42500 } });
+  for (const amount of [0, -1, 10.5, "42500", 60_000_000]) assert.equal(parseQuote({ subjectIds: ["a"], amount }).ok, false);
+  const none = parseQuote({ subjectIds: ["a"], amount: null, promo: "NEW" });
+  assert.ok(none.ok && none.value.amount === undefined && none.value.promo === "NEW");
+});
+
+test("своя сумма делится по предметам пропорционально прайсу, без потери тенге", () => {
+  const two = splitCustom([{ id: "a", weight: 24000 }, { id: "b", weight: 18000 }], 42500);
+  assert.deepEqual(two.map((i) => i.amount), [24285, 18215]);
+  assert.equal(two.reduce((a, i) => a + i.amount, 0), 42500);
+  assert.deepEqual(splitCustom([{ weight: 30000 }], 42500).map((i) => i.amount), [42500]);
+  assert.deepEqual(splitCustom([{ weight: 0 }, { weight: 0 }], 101).map((i) => i.amount), [50, 51]);
 });
