@@ -13,6 +13,7 @@ import { UserError, asResult, assertEditor, int, parseDate, str, dateOrToday } f
 import { MAX_PERIOD_MONTHS, invoicePeriodLabel } from "@/lib/period";
 import { nextStudyMonth, studyMonthLabel } from "@/lib/packages";
 import { invalidatePackageAlerts } from "@/lib/reminders";
+import { notifySales } from "@/lib/sales-notify";
 
 // «Месяц обучения» из формы: номер пакета занятий, с которого начинается счёт, и сколько
 // месяцев оплачено. Пусто — следующий по порядку у ученика. При правке счёта пустое поле
@@ -93,6 +94,7 @@ async function createInvoiceImpl(studentId: string, formData: FormData) {
   });
   await recalc(studentId);
   invalidatePackageAlerts(); // остаток оплаченных занятий изменился
+  notifySales();
 
   const stSub = await prisma.student.findUnique({ where: { id: studentId }, select: { name: true } });
   const savedLabel = basePrice > price && basePrice > 0 ? ` (−${Math.round((1 - price / basePrice) * 100)}%)` : "";
@@ -155,6 +157,7 @@ export async function createPayment(formData: FormData) {
   // Задолженность считается автоматически из неоплаченных счетов
   await recalc(studentId);
   invalidatePackageAlerts(); // остаток оплаченных занятий изменился
+  notifySales();
   revalidatePath("/payments");
   revalidatePath("/students");
   revalidatePath(`/students/${studentId}`);
@@ -211,6 +214,7 @@ export async function receivePayment(paymentId: string, amountIn: number | null,
   );
   await recalc(payment.studentId);
   invalidatePackageAlerts(); // остаток оплаченных занятий изменился
+  notifySales();
   revalidatePath("/payments");
   revalidatePath("/students");
   revalidatePath(`/students/${payment.studentId}`);
@@ -278,6 +282,7 @@ async function refundPaymentImpl(paymentId: string, formData: FormData) {
   await logAudit("UPDATE", "Возврат", `${payment.student.name} · ${money(sum)}`);
   await recalc(payment.studentId);
   invalidatePackageAlerts(); // остаток оплаченных занятий изменился
+  notifySales();
   revalidatePath("/payments");
   revalidatePath("/students");
   revalidatePath(`/students/${payment.studentId}`);
@@ -391,6 +396,7 @@ async function updatePaymentImpl(paymentId: string, formData: FormData) {
   await recalc(payment.studentId);
   if (studentId !== payment.studentId) await recalc(studentId);
   invalidatePackageAlerts(); // остаток оплаченных занятий изменился
+  notifySales();
   revalidatePath("/payments");
   revalidatePath("/payments/daily");
   revalidatePath("/students");
@@ -412,6 +418,7 @@ export async function deletePayment(paymentId: string) {
   );
   await recalc(payment.studentId);
   invalidatePackageAlerts(); // остаток оплаченных занятий изменился
+  notifySales();
   revalidatePath("/payments");
   revalidatePath("/payments/daily");
   revalidatePath("/students");
