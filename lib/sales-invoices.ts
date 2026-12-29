@@ -7,6 +7,7 @@ import { logAudit } from "./audit";
 import { money } from "./format";
 import { recalc } from "./overdue";
 import { invalidatePackageAlerts } from "./reminders";
+import { notifySales } from "./sales-notify";
 import { kzPhone } from "./bot-phones";
 import { normalizePhoneOrNull } from "./phone";
 import { getSettings, parseDiscounts } from "./settings";
@@ -170,6 +171,7 @@ export async function paySalesInvoice(paymentId: string, m: MoneyInput) {
   await recalc(p.studentId);
   invalidatePackageAlerts();
   await logAudit("UPDATE", "Оплата", `${p.student.name} · принято ${money(m.amount)} (${method}) · CRM продаж`);
+  notifySales();
   return { paidAmount, status };
 }
 
@@ -190,6 +192,7 @@ export async function refundSalesInvoice(paymentId: string, m: MoneyInput) {
   await recalc(p.studentId);
   invalidatePackageAlerts();
   await logAudit("UPDATE", "Возврат", `${p.student.name} · ${money(m.amount)} · CRM продаж`);
+  notifySales();
   return { refundedAmount };
 }
 
